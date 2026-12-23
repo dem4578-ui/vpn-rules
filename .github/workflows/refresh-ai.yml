@@ -19,7 +19,7 @@ jobs:
   refresh:
     if: github.repository == 'dem4578-ui/vpn-rules' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Check official sources and update only AI.list
         env:
@@ -139,26 +139,151 @@ jobs:
               managed = [BEGIN, f"# Sources verified {month} UTC", VOICE, *render(voice), CLAUDE, *render(claude), END]
               return ("\n".join(lines[:start] + managed + lines[stop:]) + "\n").encode("utf-8")
 
+          # Read only the published network requirement sections, never arbitrary page links.
+          import html
+
+          HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+          BRAND = re.compile(r"(?:^|\.)(?:openai|chatgpt|oai|claude|anthropic)[a-z0-9-]*\.[a-z]+$")
+          SHARED = set(("google.com googleapis.com gstatic.com cloudflare.com cloudflare.net "
+                        "amazonaws.com azure.com windows.net apple.com microsoft.com github.com "
+                        "github.io githubusercontent.com cloudfront.net livekit.cloud npmjs.org "
+                        "storage.googleapis.com registry.npmjs.org api.github.com raw.githubusercontent.com "
+                        "formulae.brew.sh *-review.googlesource.com").split())
+
+          def section(text, heading):
+              pieces = re.split(r"^" + re.escape(heading) + r"[ \t]*$", text, flags=re.M)
+              require(len(pieces) == 2, "Unexpected documentation layout: " + heading)
+              return re.split(r"^#{1,6} ", pieces[1], maxsplit=1, flags=re.M)[0]
+
+          def chatgpt_hosts(page):
+              blocks = re.split(r"<h2\b[^>]*>", page, flags=re.I)
+              allow = [b for b in blocks if b.startswith("OpenAI/ChatGPT domains to allowlist</h2>")]
+              require(len(allow) == 1, "Missing ChatGPT domain list")
+              items = re.findall(r"<li\b[^>]*>(.*?)</li>", allow[0].split("</ul>")[0], re.S)
+              hosts = {html.unescape(re.sub("<[^>]+>", "", item)).strip() for item in items}
+              for block in blocks:
+                  if block.startswith("WebSocket requirements for ChatGPT"):
+                      hosts.update(re.findall(r"wss://([a-z0-9.-]+)(?=[/<\s])", block))
+              require("*.chatgpt.com" in hosts and "*.oaiusercontent.com" in hosts, "Unexpected ChatGPT data")
+              return hosts
+
+          def desktop_hosts(text):
+              block = section(text, "### Network access requirements")
+              hosts = {s.strip() for chunk in re.findall(r"```[^\n]*\n(.*?)```", block, re.S)
+                       for s in chunk.splitlines() if s.strip()}
+              hosts.update(re.findall(r"`([a-z0-9*.-]+\.[a-z]+)`", block))
+              require("*.claude.ai" in hosts and "*.claudemcpcontent.com" in hosts, "Unexpected Claude Desktop data")
+              return hosts
+
+          def code_hosts(text):
+              table = section(text, "## Network access requirements")
+              hosts = {item for line in table.splitlines() if line.startswith("| `")
+                       for item in re.findall(r"`([^`]+)`", line.split("|")[1])}
+              assets = section(text, "#### Third-party hosts for artifact fonts and libraries")
+              hosts.update(re.findall(r"`([a-z0-9*.-]+\.[a-z]+)`", assets))
+              require("api.anthropic.com" in hosts and "cdn.jsdelivr.net" in hosts, "Unexpected Claude Code data")
+              return hosts
+
+          SOURCES = [
+              ("ChatGPT", "help.openai.com", "/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps", chatgpt_hosts),
+              ("Claude Desktop", "code.claude.com", "/docs/en/desktop.md", desktop_hosts),
+              ("Claude Code + Artifacts", "code.claude.com", "/docs/en/network-config.md", code_hosts),
+          ]
+
+          def domain_rules(hosts):
+              require(5 <= len(hosts) <= 180, "Unexpected domain count")
+              result = set()
+              for item in hosts:
+                  item = item.lower()
+                  if item in SHARED:
+                      continue
+                  host = item.removeprefix("*.")
+                  require(len(host) <= 253 and HOST.fullmatch(host), "Malformed domain entry")
+                  require(host.rsplit(".", 1)[1] not in {"arpa", "local", "lan", "internal", "localhost", "onion", "test", "invalid"}, "Non-public domain")
+                  result.add(("DOMAIN-SUFFIX" if item.startswith("*.") else "DOMAIN", host))
+              return result
+
+          def add_domains(current, candidates):
+              lines = current.decode("utf-8").splitlines()
+              require(lines.count(BEGIN) == 1 and lines.count(END) == 1 and lines.index(BEGIN) < lines.index(END), "IP markers missing")
+              rules = {tuple(line.lower().split(",")[:2]) for line in lines if "," in line}
+              exact = {h for k, h in rules if k == "domain"}
+              suffixes = {h for k, h in rules if k == "domain-suffix"}
+              additions = []
+              skipped = []
+              # Wider official patterns first. A suffix covers its root and all descendants.
+              for kind, host in sorted(candidates, key=lambda x: (x[0] == "DOMAIN", x[1].count("."), x[1])):
+                  if any(host == s or host.endswith("." + s) for s in suffixes):
+                      continue
+                  if kind == "DOMAIN" and host in exact:
+                      continue
+                  if host in SHARED or (kind == "DOMAIN-SUFFIX" and not BRAND.search(host)):
+                      skipped.append(host)
+                      continue
+                  (suffixes if kind == "DOMAIN-SUFFIX" else exact).add(host)
+                  additions.append(kind + "," + host)
+              require(len(additions) <= 20, "Too many new domains for one update")
+              if skipped:
+                  print("::warning::Shared wildcard or service skipped: " + ", ".join(skipped))
+              if not additions:
+                  return current, []
+              # Append only. Existing manual rules and the complete IP section stay intact.
+              pos = lines.index(BEGIN)
+              lines[pos:pos] = sorted(additions)
+              return ("\n".join(lines) + "\n").encode("utf-8"), sorted(additions)
+
           def main():
-              voice = openai(request("openai.com", "/chatgpt-voice.json"))
-              claude = anthropic(request("platform.claude.com", "/docs/en/api/ip-addresses.md"))
+              errors = []
+              candidates = set()
+              summary = []
+              for label, host, path, parse in SOURCES:
+                  try:
+                      entries = parse(request(host, path).decode("utf-8").replace("\r\n", "\n"))
+                      accepted = domain_rules(entries)
+                      candidates.update(accepted)
+                      summary.append(f"{label}: {len(accepted)} network entries checked")
+                  except Exception as exc:
+                      errors.append(label)
+                      print(f"::warning::{label} check failed ({type(exc).__name__})")
               info = json.loads(request("api.github.com", FILE + "?ref=main"))
               require(info["path"] == "AI.list" and info["encoding"] == "base64", "Unexpected repository file")
-              before = base64.b64decode(info["content"])
-              month = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m")
-              after = rebuild(before, voice, claude, month)
-              require(after == rebuild(after, voice, claude, month), "Unstable output")
-              print(f"ChatGPT Voice: {len(voice)} | Claude inbound: {len(claude)}")
-              if before == after:
-                  print("AI.list is already current")
-                  return
-              # Passing the current blob SHA prevents overwriting a concurrent user edit.
-              result = json.loads(request("api.github.com", FILE, {
-                  "message": f"Refresh AI.list ({len(voice)} Voice, {len(claude)} Claude networks)",
-                  "branch": "main", "sha": info["sha"],
-                  "content": base64.b64encode(after).decode("ascii"),
-              }))
-              print("Published:", result["commit"]["html_url"])
+              before = after = base64.b64decode(info["content"])
+              try:
+                  voice = openai(request("openai.com", "/chatgpt-voice.json"))
+                  claude = anthropic(request("platform.claude.com", "/docs/en/api/ip-addresses.md"))
+                  month = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m")
+                  updated = rebuild(before, voice, claude, month)
+                  require(updated == rebuild(updated, voice, claude, month), "Unstable IP output")
+                  after = updated
+                  summary.append(f"ChatGPT Voice: {len(voice)} | Claude inbound: {len(claude)}")
+              except Exception as exc:
+                  errors.append("IP lists")
+                  print(f"::warning::IP section preserved ({type(exc).__name__})")
+              try:
+                  updated, added = add_domains(after, candidates)
+                  require(updated == add_domains(updated, candidates)[0], "Unstable domain output")
+                  after = updated
+                  summary.append(f"New domain rules: {len(added)}")
+                  summary.extend(added)
+              except Exception as exc:
+                  errors.append("domain validation")
+                  print(f"::warning::Domain section preserved ({type(exc).__name__})")
+              if before != after:
+                  result = json.loads(request("api.github.com", FILE, {
+                      "message": "Sync AI.list with OpenAI and Anthropic network requirements",
+                      "branch": "main", "sha": info["sha"],
+                      "content": base64.b64encode(after).decode("ascii"),
+                  }))
+                  summary.append("Published: " + result["commit"]["html_url"])
+              else:
+                  summary.append("AI.list unchanged")
+              if errors:
+                  summary.append("Checks requiring attention: " + ", ".join(errors))
+              print("\n".join(summary))
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as log:
+                      log.write("### AI.list\n\n- " + "\n- ".join(summary) + "\n")
+              require(not errors, "Incomplete checks: " + ", ".join(errors))
 
           if __name__ == "__main__":
               main()
