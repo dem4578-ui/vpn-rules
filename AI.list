@@ -28,3 +28,6 @@ DOMAIN-SUFFIX,grok.x.ai
 DOMAIN,accounts.x.ai
 DOMAIN-SUFFIX,api.x.ai
 DOMAIN,www.disneyplus.com
+DOMAIN-SUFFIX,openai.com
+DOMAIN-SUFFIX,oaistatsig.com
+DOMAIN-SUFFIX,openaimerge.com
