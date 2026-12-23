@@ -1,0 +1,164 @@
+name: Refresh AI networks
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/refresh-ai.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-ai-main
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.repository == 'dem4578-ui/vpn-rules' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check official sources and update only AI.list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 {0}
+        run: |
+          import base64
+          import datetime
+          import hashlib
+          import http.client
+          import ipaddress
+          import json
+          import os
+          import re
+          import time
+
+          FILE = "/repos/dem4578-ui/vpn-rules/contents/AI.list"
+          BEGIN = "# BEGIN AUTO IP - edit personal rules outside this section"
+          END = "# END AUTO IP"
+          VOICE = "# OpenAI ChatGPT Voice"
+          CLAUDE = "# Anthropic inbound"
+          # Exact original list of 859 Voice rules before the first run.
+          LEGACY = "d95d911869d608846007c8d78265f0ac310cdb06c36df26e05b1f3bb7f3d3393"
+
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+
+          def request(host, path, payload=None):
+              headers = {"User-Agent": "vpn-rules-refresh/1.0", "Accept-Encoding": "identity"}
+              if host == "api.github.com":
+                  headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
+                  headers["Accept"] = "application/vnd.github+json"
+              body = None
+              if payload is not None:
+                  require(host == "api.github.com" and path == FILE, "Wrong target")
+                  headers["Content-Type"] = "application/json"
+                  body = json.dumps(payload).encode()
+              for attempt in range(3):
+                  con = http.client.HTTPSConnection(host, timeout=25)
+                  try:
+                      con.request("GET" if body is None else "PUT", path, body, headers)
+                      response = con.getresponse()
+                      if response.status != 200:
+                          raise OSError(f"{host} {path}: HTTP {response.status}")
+                      data = response.read(1500001)
+                      require(0 < len(data) <= 1500000, "Invalid response length")
+                      return data
+                  except (OSError, http.client.HTTPException):
+                      if attempt == 2 or body is not None:
+                          raise
+                      time.sleep(3 * (attempt + 1))
+                  finally:
+                      con.close()
+
+          def network(value, version, minimum):
+              require(isinstance(value, str) and "/" in value and "%" not in value, "Invalid CIDR")
+              n = ipaddress.ip_network(value, strict=True)
+              require(n.version == version and n.prefixlen >= minimum, "Unexpected network size or family")
+              require(n.is_global and not n.is_multicast and not n.is_reserved, "Non-public address")
+              return n
+
+          def openai(data):
+              entries = json.loads(data)["prefixes"]
+              require(isinstance(entries, list) and 100 <= len(entries) <= 5000, "Unexpected Voice feed")
+              nets = set()
+              for row in entries:
+                  require(isinstance(row, dict) and len(row) == 1, "Unknown Voice entry")
+                  key, value = next(iter(row.items()))
+                  version, minimum = {"ipv4Prefix": (4, 24), "ipv6Prefix": (6, 48)}[key]
+                  nets.add(network(value, version, minimum))
+              require(len(nets) == len(entries), "Duplicate Voice entries")
+              require(sum(n.num_addresses for n in nets if n.version == 4) <= 16384, "Excessive Voice coverage")
+              return nets
+
+          def anthropic(data):
+              text = data.decode("utf-8").replace("\r\n", "\n")
+              sections = re.split(r"^## Inbound IP addresses[ \t]*$", text, flags=re.M)
+              require(len(sections) == 2, "Missing or ambiguous Anthropic inbound section")
+              block = re.split(r"^## ", sections[1], maxsplit=1, flags=re.M)[0]
+              nets = set()
+              for version, minimum in [(4, 20), (6, 40)]:
+                  pattern = rf"^### IPv{version}[ \t]*\n\s*```[^\n]*\n([^`]+?)\n```[ \t]*$"
+                  chunks = re.findall(pattern, block, flags=re.M)
+                  require(len(chunks) == 1, f"Check Claude IPv{version} format")
+                  for value in chunks[0].strip().splitlines():
+                      nets.add(network(value.strip(), version, minimum))
+              require(2 <= len(nets) <= 64, "Unexpected number of Claude networks")
+              return nets
+
+          def render(nets):
+              ordered = sorted(nets, key=lambda n: (n.version, int(n.network_address), n.prefixlen))
+              return [f"IP-CIDR,{n},no-resolve" for n in ordered]
+
+          def rebuild(original, voice, claude, month):
+              lines = original.decode("utf-8").splitlines()
+              if BEGIN not in lines and END not in lines:
+                  # Bootstrap only from the known pre-automation IP block.
+                  start = next(i for i, line in enumerate(lines) if line.startswith("IP-CIDR,"))
+                  stop = start + 859
+                  prior = lines[start:stop]
+                  require(hashlib.sha256("\n".join(prior).encode()).hexdigest() == LEGACY,
+                          "Unexpected original AI.list, leaving it untouched")
+              else:
+                  require(lines.count(BEGIN) == lines.count(END) == 1, "Unexpected marker count")
+                  start, stop = lines.index(BEGIN), lines.index(END) + 1
+                  old = lines[start:stop]
+                  require(len(old) > 5 and old[2] == VOICE and old.count(CLAUDE) == 1, "Invalid managed block")
+                  require(re.fullmatch(r"# Sources verified \d{4}-\d{2} UTC", old[1]), "Invalid timestamp")
+                  split = old.index(CLAUDE)
+                  prior = old[3:split]
+                  require(all(re.fullmatch(r"IP-CIDR,[0-9a-f.:]+/\d+,no-resolve", line)
+                              for line in prior + old[split+1:-1]), "Manual edits inside automatic section")
+              require(len(prior) // 2 <= len(voice) <= len(prior) * 2, "Large change in Voice count")
+              require(len(set(prior).intersection(render(voice))) >= len(prior) // 2, "High Voice turnover")
+              # One verification stamp per month even if provider addresses stay the same.
+              managed = [BEGIN, f"# Sources verified {month} UTC", VOICE, *render(voice), CLAUDE, *render(claude), END]
+              return ("\n".join(lines[:start] + managed + lines[stop:]) + "\n").encode("utf-8")
+
+          def main():
+              voice = openai(request("openai.com", "/chatgpt-voice.json"))
+              claude = anthropic(request("platform.claude.com", "/docs/en/api/ip-addresses.md"))
+              info = json.loads(request("api.github.com", FILE + "?ref=main"))
+              require(info["path"] == "AI.list" and info["encoding"] == "base64", "Unexpected repository file")
+              before = base64.b64decode(info["content"])
+              month = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m")
+              after = rebuild(before, voice, claude, month)
+              require(after == rebuild(after, voice, claude, month), "Unstable output")
+              print(f"ChatGPT Voice: {len(voice)} | Claude inbound: {len(claude)}")
+              if before == after:
+                  print("AI.list is already current")
+                  return
+              # Passing the current blob SHA prevents overwriting a concurrent user edit.
+              result = json.loads(request("api.github.com", FILE, {
+                  "message": f"Refresh AI.list ({len(voice)} Voice, {len(claude)} Claude networks)",
+                  "branch": "main", "sha": info["sha"],
+                  "content": base64.b64encode(after).decode("ascii"),
+              }))
+              print("Published:", result["commit"]["html_url"])
+
+          if __name__ == "__main__":
+              main()
